@@ -10,9 +10,12 @@ permissions the agent working on it runs under.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
+from collections.abc import Iterator
+from datetime import datetime
 from importlib import resources
 from pathlib import Path
 
@@ -189,6 +192,55 @@ def protected_branch_rules(branches: tuple[str, ...]) -> list[str]:
     return rules
 
 
+# How much of the end of a conversation to read for its last message.
+TAIL = 256 * 1024
+
+
+def _records(lines: list[bytes]) -> Iterator[dict]:
+    for line in lines:
+        # The first line of a tail is cut, and the last one can be half written.
+        with contextlib.suppress(ValueError):
+            record = json.loads(line)
+            if isinstance(record, dict):
+                yield record
+
+
+def _conversation_cwd(path: Path) -> str:
+    """The directory a conversation started in.
+
+    Read from the file: the folder name has a dash for every other character,
+    so it does not give the path back.
+    """
+    with path.open("rb") as f:
+        for line in f:
+            for record in _records([line]):
+                if isinstance(record.get("cwd"), str):
+                    return record["cwd"]
+    return ""
+
+
+def _last_message(path: Path) -> float:
+    """When the last message was written, 0 when there is none.
+
+    Not the date of the file: Claude Code also writes to it with no new message,
+    and a file can be two weeks younger than its last one. See docs/traps.md.
+    """
+    with path.open("rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(max(0, size - TAIL))
+        tail = f.read().splitlines()
+        records = list(_records(tail))
+        if size > TAIL and not any(r.get("type") in ("user", "assistant") for r in records):
+            # One huge message at the end. Rare, so read it all.
+            f.seek(0)
+            records = list(_records(f.read().splitlines()))
+    for record in reversed(records):
+        if record.get("type") in ("user", "assistant"):
+            with contextlib.suppress(KeyError, TypeError, ValueError):
+                return datetime.fromisoformat(record["timestamp"]).timestamp()
+    return 0.0
+
+
 class ClaudeAgent:
     name = "claude"
     binary = "claude"
@@ -296,6 +348,19 @@ class ClaudeAgent:
         if model:
             written += write_file(ctx.root / EXPLORE_PATH, EXPLORE_AGENT.format(model=model))
         return written
+
+    # -- conversations ---------------------------------------------------
+    def last_used(self) -> dict[Path, float]:
+        home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        found: dict[Path, float] = {}
+        for path in (home / "projects").glob("*/*.jsonl"):
+            # Another session can delete or write a file while we read.
+            with contextlib.suppress(OSError):
+                when = _last_message(path)
+                cwd = _conversation_cwd(path) if when else ""
+                if cwd:
+                    found[Path(cwd)] = max(when, found.get(Path(cwd), 0.0))
+        return found
 
     # -- running ---------------------------------------------------------
     def launch_cmd(self, ctx: RenderContext, *, brief: bool) -> str:

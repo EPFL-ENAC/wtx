@@ -150,12 +150,29 @@ class Agent(Protocol):
         """Hooks for the user's machine-level config, used by install-machine."""
         ...
 
+    def last_used(self) -> dict[Path, float]:
+        """When a person or the agent last spoke, per directory it ran in.
 
-def get(name: str) -> Agent:
+        Epoch seconds, for every conversation on this machine, for `wtx
+        recent`. Empty when the agent was never used or its files cannot be
+        read.
+        """
+        ...
+
+
+def _table() -> dict[str, Agent]:
     from .claude import ClaudeAgent
     from .opencode import OpencodeAgent
 
-    table = {"claude": ClaudeAgent(), "opencode": OpencodeAgent()}
+    return {"claude": ClaudeAgent(), "opencode": OpencodeAgent()}
+
+
+def every() -> list[Agent]:
+    return list(_table().values())
+
+
+def get(name: str) -> Agent:
+    table = _table()
     if name not in table:
         raise KeyError(f"unknown agent tool {name!r}, expected claude or opencode")
     return table[name]

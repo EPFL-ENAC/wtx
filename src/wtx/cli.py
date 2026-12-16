@@ -23,6 +23,7 @@ from . import (
     machine,
     notify,
     orchestrate,
+    recent,
     repos,
     review,
     tmux,
@@ -353,6 +354,69 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     if state not in ("up", "absent"):
         raise UserError(tmux.server_remedy(state, err))
     return tmux.open_dashboard()
+
+
+def cmd_recent(args: argparse.Namespace) -> int:
+    """Where you last worked, in every repo, and reopen what you pick.
+
+    Runs from anywhere: after a reboot you may not know which repo it was.
+    """
+    if args.count < 0:
+        raise UserError("the count must be 0 (everything) or more")
+    rows = recent.checkouts(args.count)
+    live = set(tmux.list_sessions()) if tmux.available() else set()
+    if args.json:
+        out = [
+            {
+                "repo": row.repo,
+                "branch": row.branch,
+                "path": str(row.path),
+                "main": row.is_main,
+                "session": row.session,
+                "live": row.session in live,
+                "last_used": int(row.used),
+            }
+            for row in rows
+        ]
+        print(json.dumps(out, indent=2))
+        return 0
+    if not rows:
+        say("no agent conversation found in a repo with a wtx.toml")
+        return 0
+    repo_width = max(len(row.repo) for row in rows)
+    for number, row in enumerate(rows, 1):
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(row.used))
+        tag = " (main)" if row.is_main else ""
+        up = "  [up]" if row.session in live else ""
+        print(f"{number:>3}  {when}  {row.repo:{repo_width}}  {row.branch}{tag}{up}")
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return 0
+    try:
+        picked = recent.parse_choice(input("reopen (numbers, Enter for none): "), len(rows))
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return 0
+    except ValueError as exc:
+        raise UserError(str(exc)) from exc
+    return _reopen([rows[i] for i in picked])
+
+
+def _reopen(rows: list[recent.Checkout]) -> int:
+    """One checkout: attach to its session. Several: detached, then the dashboard."""
+    failed = False
+    for row in rows:
+        try:
+            ctx = context.load(cwd=row.path)
+            agent = agents.get(ctx.agent_tool)
+        except (context.ContextError, config_mod.ConfigError, KeyError) as exc:
+            # The others must still come back.
+            warn(f"{row.session}: {exc}")
+            failed = True
+            continue
+        tmux.ensure_session(ctx, agent, repos.resolve_all(ctx), attach_after=len(rows) == 1)
+    if len(rows) > 1 and workmux.available():
+        tmux.open_dashboard()
+    return 1 if failed else 0
 
 
 def cmd_done(args: argparse.Namespace) -> int:
@@ -1171,6 +1235,15 @@ def build_parser() -> argparse.ArgumentParser:
             )
         )
     )
+
+    s = sub.add_parser(
+        "recent", help="where you last worked, in every repo, and reopen what you pick"
+    )
+    s.add_argument(
+        "count", nargs="?", type=int, default=15, help="how many to list, 0 for all (default: 15)"
+    )
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_recent)
 
     s = sub.add_parser("dashboard", help="workmux dashboard, inside tmux so Enter jumps here")
     s.set_defaults(func=cmd_dashboard)

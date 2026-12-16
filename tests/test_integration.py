@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -4197,3 +4198,140 @@ def test_dashboard_inside_tmux_runs_in_place(fake_bin: Path, monkeypatch) -> Non
     assert run(["dashboard"]) == 0
     assert calls_of(fake_bin, "workmux") == ["dashboard"]
     assert not [c for c in calls_of(fake_bin, "tmux") if c.startswith("new-session")]
+
+
+# -- wtx recent --------------------------------------------------------------
+
+
+def talk(cwd: Path, when: str) -> Path:
+    """A Claude Code conversation in cwd, with its last message at `when`.
+
+    The last line is not a message: Claude Code writes those too.
+    """
+    folder = Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = [
+        {"type": "mode", "mode": "normal"},
+        {"type": "user", "cwd": str(cwd), "timestamp": "2026-01-01T00:00:00.000Z"},
+        {"type": "assistant", "cwd": str(cwd), "timestamp": when},
+        {"type": "last-prompt", "timestamp": "2026-12-31T00:00:00.000Z"},
+    ]
+    path = folder / "a.jsonl"
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    return path
+
+
+@pytest.fixture
+def two_checkouts(wtx_repo: Path, fake_bin: Path, monkeypatch) -> tuple[Path, Path]:
+    """The main checkout, used last, and a worktree used the day before."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    tree = make_worktree(wtx_repo, "feat/x")
+    (tree / ".env.worktree").write_text("WT_BRANCH=feat/x\n")
+    talk(wtx_repo, "2026-12-15T10:00:00.000Z")
+    talk(tree, "2026-12-14T10:00:00.000Z")
+    return wtx_repo, tree
+
+
+def recent_rows(capsys, *args: str) -> list[dict]:
+    capsys.readouterr()
+    assert run(["recent", *args, "--json"]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def answer(monkeypatch, text: str) -> None:
+    """A terminal, and somebody who types `text` at the question."""
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda _="": text)
+
+
+def test_recent_works_from_any_folder(two_checkouts, tmp_path: Path, monkeypatch, capsys) -> None:
+    main_dir, tree = two_checkouts
+    monkeypatch.chdir(tmp_path)
+    assert [(r["path"], r["branch"], r["main"]) for r in recent_rows(capsys)] == [
+        (str(main_dir), "dev", True),
+        (str(tree), "feat/x", False),
+    ]
+    assert [r["branch"] for r in recent_rows(capsys, "1")] == ["dev"]
+
+
+def test_recent_sorts_on_the_last_message_not_on_the_file_date(two_checkouts, capsys) -> None:
+    """Claude Code writes to the file with no new message, see docs/traps.md."""
+    _, tree = two_checkouts
+    os.utime(talk(tree, "2026-12-14T10:00:00.000Z"), (2_000_000_000, 2_000_000_000))
+    assert [r["branch"] for r in recent_rows(capsys)] == ["dev", "feat/x"]
+
+
+def test_recent_reads_past_a_huge_last_message(two_checkouts, monkeypatch, capsys) -> None:
+    from wtx.agents import claude
+
+    monkeypatch.setattr(claude, "TAIL", 20)
+    assert [r["branch"] for r in recent_rows(capsys)] == ["dev", "feat/x"]
+
+
+def test_recent_leaves_out_what_wtx_cannot_reopen(
+    two_checkouts, sibling: Path, tmp_path: Path, capsys
+) -> None:
+    main_dir, _ = two_checkouts
+    before = recent_rows(capsys)
+    when = "2026-12-16T10:00:00.000Z"
+    talk(sibling, when)  # no wtx.toml
+    talk(tmp_path / "gone", when)
+    talk(make_worktree(main_dir, "agent-1"), when)  # not set up by wtx
+    # Removed worktree, folder still there: git answers with the main checkout.
+    left = main_dir / ".claude" / "worktrees" / "left"
+    left.mkdir()
+    talk(left, when)
+    assert recent_rows(capsys) == before
+
+
+def test_recent_survives_a_broken_repo(two_checkouts, capsys) -> None:
+    main_dir, _ = two_checkouts
+    (main_dir / "wtx.toml").write_text("[repo\n")
+    assert recent_rows(capsys) == []
+
+
+def test_recent_reads_opencode_too(two_checkouts, capsys) -> None:
+    import sqlite3
+
+    _, tree = two_checkouts
+    db = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+    db.parent.mkdir(parents=True)
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE session (directory TEXT, time_updated INTEGER)")
+    con.execute("INSERT INTO session VALUES (?, ?)", (str(tree), 1_900_000_000_000))
+    con.commit()
+    con.close()
+    first = recent_rows(capsys)[0]
+    assert (first["branch"], first["last_used"]) == ("feat/x", 1_900_000_000)
+
+
+def test_recent_attaches_to_the_one_you_pick(
+    two_checkouts, fake_bin: Path, monkeypatch, capsys
+) -> None:
+    session = recent_rows(capsys)[1]["session"]
+    answer(monkeypatch, "2")
+    assert run(["recent"]) == 0
+    assert len([c for c in calls_of(fake_bin, "workmux") if c.startswith("open")]) == 1
+    assert f"attach-session -t ={session}" in calls_of(fake_bin, "tmux")
+
+
+def test_recent_opens_several_then_the_dashboard(
+    two_checkouts, fake_bin: Path, monkeypatch
+) -> None:
+    answer(monkeypatch, "1, 2")
+    assert run(["recent"]) == 0
+    assert len([c for c in calls_of(fake_bin, "workmux") if c.startswith("open")]) == 2
+    tmux_calls = calls_of(fake_bin, "tmux")
+    assert not [c for c in tmux_calls if c.startswith("attach-session")]
+    assert tmux_calls[-1].endswith("workmux dashboard")
+
+
+@pytest.mark.parametrize(("text", "code"), [("", 0), ("3", 1), ("x", 1), ("0", 1)])
+def test_recent_opens_nothing_without_a_good_number(
+    two_checkouts, fake_bin: Path, monkeypatch, text: str, code: int
+) -> None:
+    answer(monkeypatch, text)
+    assert run(["recent"]) == code
+    assert not [c for c in calls_of(fake_bin, "workmux") if c.startswith("open")]

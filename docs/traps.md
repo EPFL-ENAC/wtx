@@ -62,6 +62,13 @@ attached somewhere, and the dashboard quits as if it worked. `wtx dashboard`
 (and `wtx all`) run it in place inside tmux, and from a plain terminal in a
 session `wtx-dashboard` this terminal attaches to. A test checks both.
 
+**The date of a conversation file is not when you last worked.** Claude Code
+also writes to the file with no new message in it. On a real machine some
+files were two weeks younger than their last message. `wtx recent` reads the
+time of the last message in the file. And the folder name of a conversation
+does not give the path back (every other character is a dash), so it reads
+the `cwd` in the file too.
+
 **The hook must not open the session.** When a human runs `workmux add`,
 workmux opens the session after its `post_create` hook. When `wtx go` runs,
 it opens the session once the brief is in place. A session opened by the hook

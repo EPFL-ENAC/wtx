@@ -23,6 +23,7 @@ again. `--no-attach` skips the attach.
 wtx go feat/thing                # cut from origin/<base_branch>
 wtx go fix/bug origin/stage      # cut from another base
 wtx all                          # after a reboot: every session back, detached
+wtx recent                       # where you last worked, in every repo
 wtx done feat/thing              # close the worktree, keep the branch
 ```
 
@@ -31,6 +32,17 @@ detached, then opens `wtx dashboard`. `wtx done [branch]` removes the
 worktree and keeps the branch. It refuses a worktree with uncommitted changes,
 `--force` discards them. Run from inside its own session, it hands the job to
 the tmux server, because removing the worktree kills the shell that runs it.
+
+`wtx all` works on one repo. `wtx recent [count]` works on all of them, and you
+can run it from any folder. It lists the checkouts where an agent last worked,
+the newest first, main checkouts included. Then it asks which ones to reopen:
+type one number to attach to that session, or several (`1 3`) to bring them
+back detached and open the dashboard. It lists 15 checkouts, `wtx recent 0`
+lists all of them, and `--json` prints the list and asks nothing.
+
+The list comes from the conversations that Claude Code and opencode keep on
+disk, so it survives a reboot. It has only repos with a `wtx.toml`, and only
+worktrees that wtx set up.
 
 `wtx tmux [--no-attach] [--brief]` only creates or attaches the session of the
 checkout you are in.
@@ -573,6 +585,7 @@ You do not run these yourself. They are listed so nothing is a mystery.
 | `wtx config [validate]` | check `wtx.toml` |
 | `wtx go <branch> [base]` | branch, worktree, session, agent. Or `all`. |
 | `wtx all` | bring every worktree's session back, detached |
+| `wtx recent [count]` | where you last worked, in every repo, and reopen what you pick |
 | `wtx dashboard` | `workmux dashboard`, inside tmux so a jump lands in this terminal |
 | `wtx done [branch]` | close a worktree, keep the branch |
 | `wtx land [branch]` | rebase, pull request, merge, clean up. `--merge`: local merge, nothing pushed. `--auto`: the agent fixes what stops the land |
