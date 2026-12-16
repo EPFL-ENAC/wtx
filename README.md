@@ -51,6 +51,7 @@ wtx go feat/thing                     # branch, worktree, session, agent, attach
 wtx go feat/thing --prompt brief.md   # same, and the agent starts on that brief
 wtx status                            # every worktree: ports, session, state
 wtx dashboard                         # every session on one screen, Enter jumps
+wtx recent                            # where you last worked, in every repo, and reopen it
 wtx review feat/thing                 # the diff in hunk, with the agent's notes
 wtx land feat/thing                   # rebase, PR, merge, clean up (main checkout)
                                       # or prefix+X then l, from the branch session

@@ -12,6 +12,9 @@ of extra readable directories.
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
+from contextlib import closing
 from importlib import resources
 from pathlib import Path
 
@@ -116,6 +119,22 @@ class OpencodeAgent:
     def render_settings(self, ctx: RenderContext) -> list[Path]:
         payload = json.dumps(self.build_settings(ctx), indent=2) + "\n"
         return write_file(ctx.root / SETTINGS_PATH, payload)
+
+    def last_used(self) -> dict[Path, float]:
+        data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+        db = data / "opencode" / "opencode.db"
+        if not db.is_file():
+            return {}
+        # Read only, so wtx can never damage it. The table is opencode's own:
+        # if a new version changes it, the list only misses these rows.
+        try:
+            with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as con:
+                rows = con.execute(
+                    "SELECT directory, MAX(time_updated) FROM session GROUP BY directory"
+                ).fetchall()
+        except sqlite3.Error:
+            return {}
+        return {Path(directory): when / 1000 for directory, when in rows if directory and when}
 
     def launch_cmd(self, ctx: RenderContext, *, brief: bool) -> str:
         """opencode's TUI takes no starting message, so a brief runs headless
