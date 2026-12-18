@@ -264,9 +264,33 @@ model follows. The `wtx-effort:` line does nothing there.
 ## Which session needs you
 
 `wtx install-machine` adds hooks to Claude Code that call `wtx notify` with the
-state of the session: `start`, `running`, `stop`, `idle` or `permission`. wtx
-keeps one state file per session under `$XDG_RUNTIME_DIR/wtx` (or a private
-`wtx-<uid>` directory in the temp dir when that variable is not set).
+state of the session: `start`, `running`, `stop`, `idle`, `permission` or
+`end`. wtx keeps one state file per session under `$XDG_RUNTIME_DIR/wtx` (or a
+private `wtx-<uid>` directory in the temp dir when that variable is not set).
+
+The hooks are for the whole machine, so they fire in every Claude session, not
+only in the ones wtx started. A `claude` that runs in no tmux session (in a
+plain terminal, in an editor, in a folder that is not a repo) gets a state too.
+Its key is `plain:<conversation id>`, and it keeps the folder and the agent
+process with it. It leaves the list:
+
+- when the conversation ends (`/exit`, `/clear`, `/resume`): the `SessionEnd`
+  hook, `wtx notify end`;
+- when its process is gone (killed, crashed, terminal closed): the next read
+  sees it, on Linux.
+
+`wtx waiting` lists every session that waits for you, on the whole machine:
+wtx sessions of every repo and plain ones, the longest wait first. A plain
+session shows its folder.
+
+```
+$ wtx waiting
+ 2h05  permission  ~/code/chant          Claude needs your permission to use Bash
+  12m  idle        intermittence/feat-x  Claude is waiting for your input
+```
+
+`--all` also shows the sessions that just finished, `--json` gives the session
+key, the folder and the conversation id.
 
 Inside tmux:
 
@@ -281,6 +305,12 @@ brings the terminal to the front, on that session. `WTX_NOTIFY_CLICK=0` turns
 the click off. The banner goes away on its own when the agent starts working
 again.
 
+The status line and the banner show plain sessions too. A click on the banner
+of a plain session cannot bring its terminal to the front: it opens a new
+terminal in its folder. The state keeps the conversation id and the process,
+so a real jump is possible later, but each terminal needs its own code (kitty
+and wezterm can focus a window from outside, GNOME Terminal on Wayland cannot).
+
 When a Claude agent stops in a branch worktree with uncommitted changes, the
 `stop` hook sends it back one time: commit the work, or say in one line why
 not. `wtx land` refuses uncommitted changes, so an agent that says "ready"
@@ -288,10 +318,16 @@ without a commit is not ready. It happens once per prompt you send, never in a
 loop, and never in the plan phase or in the main checkout. opencode has no
 hooks, it only gets the written rule.
 
+The commit nudge, the plan handoff and auto-land are for wtx sessions only. A
+plain session gets a state and a banner, nothing else. And a wtx session keeps
+its state when its agent exits: teardown clears it.
+
 ## Status
 
-`wtx status [branch]` prints one line per worktree: the branch, whether its
-session is up, its state, and its ports. Below it: a handoff that is waiting,
+`wtx status [branch]` prints one line per worktree of this repo: the branch,
+whether its session is up, its state, and its ports. For every session on the
+machine that waits for you, in every repo and outside tmux, use `wtx waiting`
+(see "Which session needs you"). Below it: a handoff that is waiting,
 the external repos (paired branch and path, or read only), and whether the
 review is up to date. `--json` gives the same data plus the session name, the
 agent and the model.
@@ -572,7 +608,7 @@ You do not run these yourself. They are listed so nothing is a mystery.
 | --- | --- |
 | `wtx hook post-create`, `pre-remove` | workmux, when it creates or removes a worktree |
 | `wtx pane <name>` | each pane of a session, when workmux opens it |
-| `wtx notify <state>` | the agent hooks, to record the session state |
+| `wtx notify <state>` | the agent hooks, to record the session state (`end`: `SessionEnd`) |
 | `wtx handoff` | the `ExitPlanMode` hook, to start the build |
 | `wtx tmux-status` | the tmux status line |
 | `wtx statusline` | the Claude Code status line |
@@ -593,6 +629,7 @@ You do not run these yourself. They are listed so nothing is a mystery.
 | `wtx open [family] [branch]` | print and open a dev server URL |
 | `wtx curl [family] [path] [curl flags]` | curl one of this worktree's servers, without knowing its port |
 | `wtx status [branch]` | ports, sessions and pairings |
+| `wtx waiting` | every session that waits for you, in every repo and outside tmux |
 | `wtx setup` | make a worktree runnable, again |
 | `wtx teardown` | kill the session and free the ports |
 | `wtx tmux` | create or attach this checkout's session |

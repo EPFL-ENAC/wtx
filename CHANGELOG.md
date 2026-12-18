@@ -28,6 +28,11 @@ you update:
 
 New:
 
+- `wtx waiting`: every Claude session that waits for you, on the whole
+  machine, the longest wait first. wtx sessions of every repo, and plain
+  `claude` sessions that run in no tmux session, which had no state before.
+  The tmux status line shows them too. Claude needs the new `SessionEnd` hook,
+  so re-run `wtx install-machine --apply`.
 - Auto-land: `wtx land <branch> --auto`, or `prefix+X a`. When the land stops
   on uncommitted work, a conflict or a failed check, the agent of the branch
   gets the problem on its own conversation, and the land runs again when it
