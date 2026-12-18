@@ -143,6 +143,52 @@ def test_a_real_session_gets_its_panes_and_roles(wtx_repo: Path, fake_bin: Path,
     assert not tmux_mod.has_session(ctx.session)
 
 
+def test_a_real_on_demand_server_waits_for_wtx_start(
+    wtx_repo: Path, fake_bin: Path, real_tmux
+) -> None:
+    """The session opens, the server does not start. `wtx start` starts it in
+    its own pane, and the pane log shows the wait."""
+    from wtx import pane as pane_mod
+    from wtx import tmux as tmux_mod
+
+    if REAL_WORKMUX is None:
+        pytest.skip("no workmux")
+
+    toml = wtx_repo / "wtx.toml"
+    text = toml.read_text()
+    assert text.count('cmd = "make run"') == 1
+    toml.write_text(text.replace('cmd = "make run"', 'cmd = "touch started"\non_demand = true'))
+    path = wtx_repo / ".claude" / "worktrees" / "feat-lazy"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "feat/lazy", str(path), "origin/dev"],
+        cwd=wtx_repo,
+        check=True,
+        capture_output=True,
+    )
+    ctx = context.load(root=path)
+    setup_mod.run_setup(ctx, start_tmux=False)
+    ctx.reload_env()
+    tmux_mod.ensure_session(ctx, agents.get("claude"), [], attach_after=False)
+
+    log = ctx.logs_dir / "backend.log"
+    for _ in range(100):
+        if log.is_file() and "is not started" in log.read_text():
+            break
+        time.sleep(0.1)
+    assert "backend is not started" in log.read_text()
+    started = path / "backend" / "started"
+    assert not started.exists()
+
+    assert pane_mod.request_start(ctx, "backend")
+    for _ in range(100):
+        if started.exists():
+            break
+        time.sleep(0.1)
+    assert started.exists()
+    tmux_mod.kill_session(ctx.session)
+
+
 def test_a_real_tmux_takes_the_land_result_message(fake_bin: Path, real_tmux) -> None:
     """The end of an in-session land: a message that stays until a key, on a
     named client. A client that left in the meantime must not be an error, the

@@ -69,6 +69,35 @@ changes, land the branch (`l`), merge it locally with no push (`m`), or
 auto-land it (`a`, see [Landing](#landing)). `prefix+r` opens the review of the branch in hunk, see
 [Review](#review).
 
+### Servers on demand
+
+With several worktrees open, each one runs its own servers, and most of the
+time nobody uses them. A server pane with `on_demand = true` does not start
+with the session. Its pane runs `wtx wait <name>` first, which prints that the
+server is not started and waits. The server starts when:
+
+- you press Enter in its pane, or
+- you or the agent run `wtx start <name>` (or `wtx start` alone, when only one
+  server waits).
+
+It is the same pane as before: the log (`log = true`) and the ports of
+`.env.worktree` work the same way. When the server stops, the pane waits
+again, so it can be started again. Ctrl-C while it waits gives the shell back.
+There is no stop command: the server stops with the session, or with Ctrl-C in
+its pane.
+
+`wtx start` sends nothing to tmux. It writes `.wt-logs/<name>.start`, and the
+`wtx wait` in the pane takes that file and returns, so the pane runs its
+command. That is why the agent can run it from its sandbox, and why it can
+only start the command the pane read from the main checkout's `wtx.toml`. If
+nobody takes the file within 5 seconds, `wtx start` removes it and says the
+server runs already or the session is not open. A file older than 30 seconds
+never starts anything.
+
+`.claude/rules/wtx.md` lists the servers that wait and how to start them. When
+`wtx curl` finds nothing on the port and a server waits, it says which one to
+start.
+
 ## workmux
 
 [workmux](https://github.com/raine/workmux) makes the worktrees and the tmux
@@ -174,7 +203,8 @@ picks the tool and `wtx go --llm` the model.
 With Claude Code, setup writes `.claude/settings.local.json` (model, subagent
 model, effort, compact window, disabled MCP servers, permissions, sandbox) and
 `.claude/rules/wtx.md`, which Claude loads every session: the ports, the log
-file of each server pane, how to use `wtx curl`, and, in a branch worktree, to
+file of each server pane, how to use `wtx curl`, which servers wait for
+`wtx start`, and, in a branch worktree, to
 commit the work before it says the work is ready to land. With
 `explore_agent_model` it also writes `.claude/agents/Explore.md`. With
 opencode, setup writes `opencode.json`.
@@ -608,6 +638,7 @@ You do not run these yourself. They are listed so nothing is a mystery.
 | --- | --- |
 | `wtx hook post-create`, `pre-remove` | workmux, when it creates or removes a worktree |
 | `wtx pane <name>` | each pane of a session, when workmux opens it |
+| `wtx wait <name>` | an on demand server pane, until it is started |
 | `wtx notify <state>` | the agent hooks, to record the session state (`end`: `SessionEnd`) |
 | `wtx handoff` | the `ExitPlanMode` hook, to start the build |
 | `wtx tmux-status` | the tmux status line |
@@ -628,6 +659,7 @@ You do not run these yourself. They are listed so nothing is a mystery.
 | `wtx review [branch]` | the agent's notes beside the diff, in hunk. `--notes` sends yours back |
 | `wtx open [family] [branch]` | print and open a dev server URL |
 | `wtx curl [family] [path] [curl flags]` | curl one of this worktree's servers, without knowing its port |
+| `wtx start [name ...]` | start a server pane that has `on_demand = true` |
 | `wtx status [branch]` | ports, sessions and pairings |
 | `wtx waiting` | every session that waits for you, in every repo and outside tmux |
 | `wtx setup` | make a worktree runnable, again |
@@ -636,6 +668,7 @@ You do not run these yourself. They are listed so nothing is a mystery.
 | `wtx brief [branch] --prompt ... [--build]` | send a prompt to a worktree's agent pane. `--build`: continue the conversation, in build mode |
 | `wtx hook <event>` | called by workmux |
 | `wtx pane <name>` | called by each pane of a session |
+| `wtx wait <name>` | called by an on demand server pane, before its command |
 | `wtx notify <state>` | called by the agent's hooks |
 | `wtx handoff` | called by the agent's `ExitPlanMode` hook |
 | `wtx tmux-status` | one line for tmux `status-right` |

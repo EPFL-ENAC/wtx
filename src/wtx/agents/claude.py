@@ -71,11 +71,13 @@ def worktree_rules(ctx: RenderContext) -> str:
         if port:
             ports.append((f.name, port))
     logs = [p.name for p in ctx.cfg.panes.by_role("server") if p.log]
+    lazy = [p.name for p in ctx.cfg.panes.on_demand]
+    running = bool(ctx.cfg.panes.always_on)
     # Agents used to say "ready to land" with nothing committed, and land
     # refuses a dirty worktree. Every branch worktree gets this, even with no
     # servers. The main checkout holds the base branch: nothing lands from it.
     finishing = not is_main and ctx.branch not in ctx.cfg.repo.protected_branches
-    if not ports and not logs and not finishing:
+    if not ports and not logs and not lazy and not finishing:
         return ""
 
     out = [
@@ -89,11 +91,22 @@ def worktree_rules(ctx: RenderContext) -> str:
             "",
             "## Testing the app",
             "",
-            "The dev servers are already running, in tmux panes you cannot see or",
-            "reach. Do not start them again. They listen on ports picked for this",
-            "worktree alone:",
-            "",
         ]
+        if not lazy:
+            out += [
+                "The dev servers are already running, in tmux panes you cannot see or",
+                "reach. Do not start them again. They listen on ports picked for this",
+                "worktree alone:",
+            ]
+        else:
+            # A server that waits is not running: saying it is sends the
+            # agent to curl a port where nothing listens.
+            out += [
+                "The dev servers run in tmux panes you cannot see or reach. Some",
+                "do not start with the session, see below. They listen on ports",
+                "picked for this worktree alone:",
+            ]
+        out.append("")
         out += [f"- {name}: <http://127.0.0.1:{port}/>" for name, port in ports]
         out += [
             "",
@@ -117,6 +130,26 @@ def worktree_rules(ctx: RenderContext) -> str:
             "when the look of the page matters. Use the ports listed here only,",
             "the other ones belong to other agents.",
         ]
+    if lazy:
+        out += [
+            "",
+            "## Servers that are not started",
+            "",
+            "These servers do not start with the session. Each one waits in its",
+            "own pane until someone starts it:",
+            "",
+        ]
+        out += [f"- `{name}`" for name in lazy]
+        out += [
+            "",
+            f"Start one only when you need it, with `wtx start {lazy[0]}`. It runs",
+            "in its pane, with this worktree's ports and its log, and stays up",
+            "until the session closes. Never run its command yourself: in the",
+            "sandbox nothing can reach it. If `wtx start` says the server did not",
+            "take the request, it runs already or the session is closed.",
+        ]
+        if running:
+            out += ["", "The other servers are already running. Do not start them again."]
     if logs:
         out += [
             "",

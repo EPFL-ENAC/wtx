@@ -762,7 +762,75 @@ def cmd_curl(args: argparse.Namespace) -> int:
         raise UserError(f"no port for {name} in this checkout, run `wtx setup`")
     from .proc import run
 
-    return run(["curl", *rest, f"http://127.0.0.1:{port}{path}"], check=False)
+    code = run(["curl", *rest, f"http://127.0.0.1:{port}{path}"], check=False)
+    if code == CURL_CONNECTION_REFUSED:
+        hint = _not_started_hint(ctx.cfg, name, port)
+        if hint:
+            print(f"wtx: {hint}", file=sys.stderr)
+    return code
+
+
+# curl's exit code when nothing listens on the port.
+CURL_CONNECTION_REFUSED = 7
+
+
+def _not_started_hint(cfg: config_mod.WtxConfig, family: str, port: int) -> str:
+    """Why nothing answers, when a server waits for `wtx start`.
+
+    The pane named like the family is the likely one. Without one, every
+    server that waits is named, the agent picks.
+    """
+    waiting = [p.name for p in cfg.panes.on_demand]
+    if not waiting:
+        return ""
+    names = [family] if family in waiting else waiting
+    return (
+        f"nothing listens on port {port}. Not started with the session: "
+        f"{', '.join(names)}. Start it with `wtx start {names[0]}`."
+    )
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    """Start a server pane that has `on_demand = true`.
+
+    The agent runs this from its sandbox, and it needs nothing more: it drops
+    a file in .wt-logs/ that the pane's `wtx wait` is watching. The pane runs
+    the command it read from the main checkout's wtx.toml, so nothing given
+    here can change what runs. See pane.py.
+    """
+    ctx = _load()
+    waiting = {p.name: p for p in ctx.cfg.panes.on_demand}
+    if not waiting:
+        raise UserError(
+            f"no server pane has on_demand = true in {config_mod.CONFIG_NAME}, "
+            "they all start with the session"
+        )
+    names = list(args.names) or (list(waiting) if len(waiting) == 1 else [])
+    if not names:
+        raise UserError(f"which server? These wait for wtx start: {', '.join(waiting)}")
+    for name in names:
+        if name not in waiting:
+            raise UserError(
+                f"{name!r} is not a server that waits for wtx start. These do: {', '.join(waiting)}"
+            )
+    failed = 0
+    for name in dict.fromkeys(names):
+        log = f".wt-logs/{name}.log" if waiting[name].log else ""
+        if pane_mod.request_start(ctx, name):
+            print(f"{name} starts." + (f" Its log is {log}." if log else ""))
+            continue
+        failed = 1
+        print(
+            f"wtx: {name} did not take the request. It runs already, or the "
+            f"session {ctx.session} is not open." + (f" Look at {log}." if log else ""),
+            file=sys.stderr,
+        )
+    return failed
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    """What an on demand server pane runs before its command. See pane.py."""
+    return pane_mod.wait(_load(), args.name)
 
 
 # `wtx curl` is the one command outside the sandbox, so these lists are what
@@ -1341,6 +1409,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.set_defaults(func=cmd_curl)
 
+    s = sub.add_parser(
+        "start",
+        help="start a server that waits (on_demand = true), in its own pane",
+    )
+    s.add_argument("names", nargs="*", help="pane names. Default: the only one that waits, if one")
+    s.set_defaults(func=cmd_start)
+
     s = sub.add_parser("status", help="ports, sessions and pairings")
     s.add_argument("branch", nargs="?", default="")
     s.add_argument("--json", action="store_true")
@@ -1416,6 +1491,10 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("pane", help="called by each pane of a workmux session")
     s.add_argument("name")
     s.set_defaults(func=cmd_pane)
+
+    s = sub.add_parser("wait", help="called by an on demand server pane, before its command")
+    s.add_argument("name")
+    s.set_defaults(func=cmd_wait)
 
     s = sub.add_parser("notify", help="called by the agent's hooks")
     s.add_argument("state", choices=list(notify.STATES))

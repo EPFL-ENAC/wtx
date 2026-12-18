@@ -2008,3 +2008,115 @@ def test_the_session_end_hook_is_installed_and_parses() -> None:
     assert fragment["SessionEnd"][0]["hooks"][0]["command"] == "wtx notify end"
     assert build_parser().parse_args(["notify", "end"]).state == "end"
     assert build_parser().parse_args(["waiting", "--all", "--json"]).all
+
+
+# -- servers on demand ----------------------------------------------------------
+
+
+def _lazy(*, also_running: bool = False) -> config.WtxConfig:
+    panes = [
+        {"name": "agent", "role": "agent"},
+        {"name": "backend", "role": "server", "cmd": "run", "log": True, "on_demand": True},
+    ]
+    if also_running:
+        panes.append({"name": "frontend", "role": "server", "cmd": "dev", "log": True})
+    return parse(
+        {
+            "repo": {"name": "app", "base_branch": "dev", "protected_branches": ["dev"]},
+            "ports": {"family": [{"name": "backend", "main": 8000}]},
+            "panes": {"pane": panes},
+        }
+    )
+
+
+def test_on_demand_is_read_and_off_by_default() -> None:
+    assert [p.name for p in _lazy(also_running=True).panes.on_demand] == ["backend"]
+    assert [p.name for p in _lazy(also_running=True).panes.always_on] == ["frontend"]
+    assert not _served().panes.on_demand
+    assert validate(_lazy()) == []
+
+
+@pytest.mark.parametrize("role", ["agent", "shell"])
+def test_on_demand_is_only_for_a_server(role: str) -> None:
+    cfg = parse(
+        {
+            "panes": {
+                "pane": [
+                    {"name": "agent", "role": "agent", "on_demand": role == "agent"},
+                    {"name": "shell", "role": "shell", "on_demand": role == "shell"},
+                ]
+            }
+        }
+    )
+    assert any(f"pane {role} has on_demand" in p for p in validate(cfg))
+
+
+def test_on_demand_must_be_a_real_bool() -> None:
+    """bool("false") is True: a quoted value would start nothing, in silence."""
+    with pytest.raises(config.ConfigError):
+        parse(
+            {"panes": {"pane": [{"name": "b", "role": "server", "cmd": "x", "on_demand": "false"}]}}
+        )
+
+
+def test_both_baselines_let_the_agent_start_a_server_with_no_prompt() -> None:
+    """wtx start runs in the sandbox: it only drops a file the pane waits for.
+    The excluded list stays `wtx curl *` alone, see the test above."""
+    from wtx.agents.opencode import OpencodeAgent
+
+    settings = ClaudeAgent().build_settings(_rctx(_lazy()))
+    assert "Bash(wtx start *)" in settings["permissions"]["allow"]
+    assert not _matches("wtx start backend", _bash_rules(settings["permissions"]["ask"]))
+    assert settings["sandbox"]["excludedCommands"] == ["wtx curl *"]
+    bash = OpencodeAgent().build_settings(_rctx(_lazy()))["permission"]["bash"]
+    assert bash["wtx start *"] == "allow"
+
+
+def _rules_in(tmp_path: Path, cfg: config.WtxConfig) -> str:
+    from wtx.agents.claude import worktree_rules
+
+    (tmp_path / ".env.worktree").write_text("BACKEND_PORT=18000\n")
+    rctx = replace(_rctx(cfg), root=tmp_path, main=tmp_path / "main")
+    return worktree_rules(rctx)
+
+
+def test_the_rules_say_which_servers_wait_and_how_to_start_them(tmp_path: Path) -> None:
+    rules = _rules_in(tmp_path, _lazy())
+    assert "## Servers that are not started" in rules
+    assert "- `backend`" in rules
+    assert "wtx start backend" in rules
+    # Nothing runs: "already running" would send the agent to a dead port.
+    assert "already running" not in rules
+    assert "cannot see or reach" in rules
+
+
+def test_the_rules_keep_the_running_servers_apart(tmp_path: Path) -> None:
+    rules = _rules_in(tmp_path, _lazy(also_running=True))
+    assert "wtx start backend" in rules
+    assert "The other servers are already running" in rules
+
+
+def test_the_rules_do_not_change_without_on_demand(tmp_path: Path) -> None:
+    rules = _rules_in(tmp_path, _served())
+    assert "The dev servers are already running" in rules
+    assert "wtx start" not in rules
+
+
+def test_init_writes_on_demand_back() -> None:
+    """A re-run of `wtx init` writes wtx.toml again from the answers: a key it
+    drops is a server that starts with the session again, in silence."""
+    from wtx import init as init_mod
+
+    answers = {
+        "repo": {"name": "app", "base_branch": "dev", "protected_branches": ["dev"]},
+        "panes": {
+            "pane": [
+                {"name": "agent", "role": "agent"},
+                {"name": "backend", "role": "server", "cmd": "run", "on_demand": True},
+            ]
+        },
+    }
+    text = init_mod.render_toml(answers)
+    cfg = parse(tomllib.loads(text))
+    assert [p.name for p in cfg.panes.on_demand] == ["backend"]
+    assert "wtx start backend" in init_mod.claude_section(answers)

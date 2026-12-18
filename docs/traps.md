@@ -160,6 +160,20 @@ which reach every other worktree's servers too.
 **It cannot reach the tmux socket.** So server panes are mirrored to
 `.wt-logs/*.log`, which is the agent's only window into why a server misbehaves.
 
+**`wtx start` must not leave the sandbox.** A start command outside the
+sandbox that types a server's `cmd` in its pane looks safe if it reads the
+command from `wtx.toml`. It is not: wtx finds the main checkout from the
+current directory, and the agent chooses that. It can make a small git repo
+with its own `wtx.toml`, give it the same repo name and branch, and the start
+command then types any command in a pane outside the sandbox. So `wtx start`
+runs in the sandbox and only drops `.wt-logs/<name>.start`. The pane's own
+`wtx wait` takes it and the pane runs the command it read when the session
+opened. `.env.worktree` is loaded once, before the wait, and not on each start:
+the agent can write that file, and a pane that sources it on request would run
+the agent's line outside the sandbox whenever the agent likes. `wtx start`
+also removes the request file before it creates it, and never follows a link:
+a human runs it outside the sandbox, in a folder the agent can write.
+
 **None of that is discoverable.** The ports are picked per worktree, the panes
 are invisible, and the log files are named after panes. wtx writes them down in
 `.claude/rules/wtx.md`, which Claude Code loads every session, and which is not
