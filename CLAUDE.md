@@ -88,7 +88,9 @@ No runtime dependencies, stdlib only (Python 3.11+). `tomllib` reads config.
   `RenderContext` in `base.py` decides model, effort and permission mode,
   including the plan/build phase of orchestration.
 - `notify.py` keeps one state file per session under `$XDG_RUNTIME_DIR/wtx`,
-  read by `wtx tmux-status` and `wtx status`. Handoff and launch records live
+  read by `wtx tmux-status`, `wtx status` and `wtx waiting`. A Claude session
+  in no tmux session gets one too, keyed `plain:<conversation id>`, and only
+  that: no nudge, no handoff, no auto-land. Handoff and launch records live
   next to them with a `.handoff` or `.launch` suffix so they are not mistaken
   for state. workmux keeps its own agent state for its dashboard, wtx never
   reads it.

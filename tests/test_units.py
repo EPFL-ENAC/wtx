@@ -1772,3 +1772,239 @@ def test_the_land_window_takes_one_key(keys: bytes, enter: bool, monkeypatch) ->
         assert termios.tcgetattr(slave) == before
     os.close(slave)
     os.close(master)
+
+
+# -- a Claude session outside tmux ---------------------------------------------
+
+
+def _plain_hooks(tmp_path: Path, monkeypatch, payload: dict):
+    """notify.handle for an agent in no tmux session. The banner is recorded,
+    not forked, and the agent process is not looked up."""
+    from wtx import notify
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setattr(notify, "session_for", lambda where: "")
+    monkeypatch.setattr(notify, "payload_from_stdin", lambda: payload)
+    monkeypatch.setattr(notify, "agent_pid", lambda: (0, 0))
+    monkeypatch.setattr(notify.tmux, "available", lambda: False)
+    banners: list[tuple] = []
+    monkeypatch.setattr(notify, "_spawn_desktop", lambda *a, **k: banners.append((a, k)))
+    return notify, banners
+
+
+def _boom(*args, **kwargs):
+    raise AssertionError("called for a plain session")
+
+
+def test_live_states_keeps_a_plain_session_that_tmux_does_not_know(tmp_path, monkeypatch) -> None:
+    """live_states drops every state with no tmux session of that name. A
+    plain session has none by definition, and must stay."""
+    from wtx import notify
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(notify.tmux, "available", lambda: True)
+    monkeypatch.setattr(notify.tmux, "list_sessions", lambda: ["app/feat-up"])
+    notify.write_state("app/feat-up", "idle")
+    notify.write_state("app/feat-gone", "idle")
+    notify.write_state(notify.plain_name("c1"), "idle", cwd=str(tmp_path))
+    assert set(notify.live_states()) == {"app/feat-up", "plain:c1"}
+    assert notify.read_state("app/feat-gone") == {}  # a dead tmux session still goes
+
+
+def test_a_plain_session_leaves_the_list_when_it_ends(tmp_path, monkeypatch) -> None:
+    payload = {"cwd": str(tmp_path), "session_id": "c1", "message": "Claude waits"}
+    notify, banners = _plain_hooks(tmp_path, monkeypatch, payload)
+    assert notify.handle("idle") == 0
+    rows = notify.waiting()
+    assert [(r["session"], r["state"], r["cwd"]) for r in rows] == [
+        ("plain:c1", "idle", str(tmp_path))
+    ]
+    assert banners[0][0][0] == "plain:c1"  # the key of the banner...
+    assert banners[0][1]["title"] == tmp_path.name  # ...and what it shows
+    assert notify.handle("end") == 0
+    assert notify.waiting() == []
+    assert notify.all_states() == {}
+
+
+def test_a_plain_session_whose_agent_is_gone_leaves_the_list(tmp_path, monkeypatch) -> None:
+    """SessionEnd does not fire on a kill or a crash. The process does say it."""
+    from wtx import notify
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(notify.tmux, "available", lambda: False)
+    processes = {100: ("claude", 1, 555)}
+    monkeypatch.setattr(notify, "_read_stat", lambda pid: processes.get(pid))
+    monkeypatch.setattr(notify, "_pid_namespace", lambda: "pid:[1]")
+
+    def plain(conversation: str, **extra) -> None:
+        notify.write_state(notify.plain_name(conversation), "idle", cwd="/x", **extra)
+
+    plain("alive", pid=100, born=555, pidns="pid:[1]")
+    plain("reused", pid=100, born=444, pidns="pid:[1]")  # same pid, another process
+    plain("dead", pid=200, born=555, pidns="pid:[1]")
+    plain("no-proc", pid=0, born=0, pidns="")  # written with no /proc: only SessionEnd
+    plain("sandboxed", pid=200, born=555, pidns="pid:[2]")  # the reader cannot see it
+    assert set(notify.live_states()) == {"plain:alive", "plain:no-proc", "plain:sandboxed"}
+    assert notify.read_state("plain:dead") == {}
+    assert notify.read_state("plain:reused") == {}
+
+
+def test_a_plain_session_gets_no_nudge_no_handoff_no_auto_land(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """They are about a wtx worktree and its tmux session. The hook returns
+    before them, and keeps nothing but the state."""
+    from wtx import autoland
+
+    payload = {"cwd": str(tmp_path), "session_id": "c1", "message": "allow Bash?"}
+    notify, _ = _plain_hooks(tmp_path, monkeypatch, payload)
+    monkeypatch.setattr(notify, "commit_nudge", _boom)
+    monkeypatch.setattr(notify, "remember_conversation", _boom)
+    monkeypatch.setattr(notify, "mark_busy", _boom)
+    monkeypatch.setattr(orchestrate, "drain", _boom)
+    monkeypatch.setattr(autoland, "resume", _boom)
+    for state in ("start", "running", "stop", "idle", "permission"):
+        assert notify.handle(state) == 0
+    assert capsys.readouterr().out == ""  # no block decision printed
+    assert notify.read_state("plain:c1")["state"] == "permission"
+    assert sorted(f.name for f in notify.state_dir().iterdir()) == ["plain%3Ac1.json"]
+
+
+def test_a_plan_accepted_outside_tmux_is_not_handed_over(wtx_repo: Path, fake_bin: Path) -> None:
+    """The ExitPlanMode hook is the other way to a handoff. With no tmux
+    session there is no pane to respawn, so no record is written."""
+    cfg = wtx_repo / "wtx.toml"
+    text = cfg.read_text()
+    assert "[agent.orchestration]\nenabled = false" in text
+    cfg.write_text(
+        text.replace(
+            "[agent.orchestration]\nenabled = false", "[agent.orchestration]\nenabled = true"
+        )
+    )
+    payload = {
+        "cwd": str(wtx_repo),
+        "session_id": "c1",
+        "tool_name": "ExitPlanMode",
+        "tool_input": {"plan": "1. do it\n\nwtx-effort: xhigh\n"},
+    }
+    assert orchestrate.capture(payload) == ""
+    assert list(orchestrate.record_file("x").parent.glob("*.handoff")) == []
+
+
+def test_a_wtx_session_keeps_its_state_as_it_was(tmp_path, monkeypatch) -> None:
+    """Same file, the same four fields, the tmux option. And the end of its
+    agent changes nothing: land.finish writes "landed" just before it."""
+    from wtx import notify
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(notify, "session_for", lambda where: "app/feat/x")
+    monkeypatch.setattr(notify, "payload_from_stdin", lambda: {"session_id": "conv-1"})
+    monkeypatch.setattr(notify, "_spawn_desktop", lambda *a, **k: None)
+    monkeypatch.setattr(orchestrate, "drain", lambda session: False)
+    monkeypatch.setattr(notify.tmux, "available", lambda: True)
+    options: list[tuple] = []
+    monkeypatch.setattr(notify.tmux, "set_session_option", lambda *a: options.append(a))
+
+    assert notify.handle("idle", cwd=tmp_path) == 0
+    path = tmp_path / "wtx" / "app%2Ffeat%2Fx.json"
+    assert set(json.loads(path.read_text())) == {"session", "state", "since", "message"}
+    assert options == [("app/feat/x", "@wtx_state", "idle")]
+
+    before = sorted(f.name for f in path.parent.iterdir())
+    text = path.read_text()
+    assert notify.handle("end", cwd=tmp_path) == 0
+    assert path.read_text() == text
+    assert sorted(f.name for f in path.parent.iterdir()) == before
+    assert notify.conversation("app/feat/x") == "conv-1"
+    assert len(options) == 1
+
+
+def test_a_plain_key_never_reaches_tmux(tmp_path, monkeypatch) -> None:
+    """tmux reads `=plain:<id>` as session "plain", window "<id>". A real
+    session called plain would get the mark, or be raised by a click."""
+    from wtx import notify
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    for name in ("available", "cmd", "out", "has_session", "set_session_option"):
+        monkeypatch.setattr(notify.tmux, name, _boom)
+    opened: list[list[str]] = []
+    monkeypatch.setattr(notify, "_open_terminal", opened.append)
+    notify.write_state("plain:c1", "idle")
+    notify.settle("plain:c1")
+    assert notify.read_state("plain:c1") == {}
+    notify._open_session("plain:c1", "/some/dir")
+    assert "/some/dir" in opened[0][-1]
+
+
+def test_the_end_of_a_session_removes_the_state_before_the_banner(tmp_path, monkeypatch) -> None:
+    """SessionEnd hooks get 1.5 s, and closing the banner calls gdbus. The
+    state file is what the list reads, so it goes first."""
+    notify, _ = _plain_hooks(tmp_path, monkeypatch, {"cwd": str(tmp_path), "session_id": "c1"})
+    seen: list[bool] = []
+    monkeypatch.setattr(
+        notify, "close_desktop", lambda s: seen.append(notify.state_file(s).exists())
+    )
+    notify.handle("idle")
+    notify.handle("end")
+    assert seen == [False]
+
+
+def test_the_agent_pid_is_found_above_the_hook_shell(monkeypatch) -> None:
+    """Claude Code runs a hook with `sh -c`: the parent can be a shell that is
+    gone as soon as the hook ends."""
+    from wtx import notify
+
+    processes = {50: ("sh", 40, 1), 40: ("claude", 30, 777), 30: ("bash", 1, 2)}
+    monkeypatch.setattr(notify, "_read_stat", lambda pid: processes.get(pid))
+    monkeypatch.setattr(notify.os, "getppid", lambda: 50)
+    assert notify.agent_pid() == (40, 777)
+    monkeypatch.setattr(notify.os, "getppid", lambda: 40)  # sh exec'd the hook
+    assert notify.agent_pid() == (40, 777)
+    processes.update({60: ("sh", 61, 1), 61: ("sh", 62, 1), 62: ("sh", 63, 1), 63: ("sh", 1, 1)})
+    monkeypatch.setattr(notify.os, "getppid", lambda: 60)
+    assert notify.agent_pid() == (0, 0)  # only shells: no answer beats a wrong one
+    monkeypatch.setattr(notify, "_read_stat", lambda pid: None)  # no /proc
+    assert notify.agent_pid() == (0, 0)
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
+def test_proc_stat_is_read_after_the_last_bracket() -> None:
+    from wtx import notify
+
+    name, parent, born = notify._read_stat(os.getpid())
+    assert parent == os.getppid()
+    assert name and born > 0
+
+
+def test_waiting_puts_the_longest_wait_first(tmp_path, monkeypatch) -> None:
+    from wtx import notify
+    from wtx.cli import _waited
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(notify.tmux, "available", lambda: False)
+    clock = iter([100.0, 50.0, 200.0])
+    monkeypatch.setattr(notify.time, "time", lambda: next(clock))
+    notify.write_state("app/feat-new", "idle")
+    notify.write_state("plain:c1", "permission", cwd=str(tmp_path / "code" / "x"))
+    notify.write_state("app/feat-done", "stop")
+
+    rows = notify.waiting()
+    assert [(r["session"], r["label"]) for r in rows] == [
+        ("plain:c1", "~/code/x"),
+        ("app/feat-new", "app/feat-new"),
+    ]
+    assert [r["session"] for r in notify.waiting(everything=True)][-1] == "app/feat-done"
+    line = notify.status_line()
+    assert "~/code/x" in line
+    assert "plain:" not in line
+    assert [_waited(s) for s in (45, 720, 7500, 3 * 86400)] == ["45s", "12m", "2h05", "3d"]
+
+
+def test_the_session_end_hook_is_installed_and_parses() -> None:
+    from wtx.cli import build_parser
+
+    fragment = ClaudeAgent().hook_fragment()
+    assert fragment["SessionEnd"][0]["hooks"][0]["command"] == "wtx notify end"
+    assert build_parser().parse_args(["notify", "end"]).state == "end"
+    assert build_parser().parse_args(["waiting", "--all", "--json"]).all

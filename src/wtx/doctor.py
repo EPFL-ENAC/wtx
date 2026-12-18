@@ -155,6 +155,15 @@ def run(cwd: Path | None = None) -> Report:
     )
     checks.append(
         Check(
+            "agent session end hook",
+            "wtx notify end" in text,
+            str(settings),
+            "wtx install-machine --apply (without it a plain session leaves `wtx waiting` late)",
+            hard=False,
+        )
+    )
+    checks.append(
+        Check(
             "agent handoff hook",
             "wtx handoff" in text,
             str(settings),

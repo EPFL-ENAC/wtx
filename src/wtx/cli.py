@@ -1084,6 +1084,42 @@ def cmd_hook(args: argparse.Namespace) -> int:
     return run_hook(args.event)
 
 
+def _waited(seconds: float) -> str:
+    """45s, 12m, 2h05, 3d: how long a session waits, short enough for a column."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        return f"{seconds // 3600}h{seconds % 3600 // 60:02d}"
+    return f"{seconds // 86400}d"
+
+
+def cmd_waiting(args: argparse.Namespace) -> int:
+    """Every session on the machine that waits for you, the longest first.
+
+    Runs from anywhere: it reads the state files, not a repo.
+    """
+    rows = notify.waiting(everything=args.all)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        say("no session waits for you")
+        return 0
+    now = time.time()
+    width = max(len(row["state"]) for row in rows)
+    for row in rows:
+        waited = _waited(now - float(row["since"] or now))
+        line = f"{waited:>5}  {row['state']:{width}}  {row['label']}"
+        first = str(row["message"]).strip().splitlines()[:1]
+        if first:
+            line += f"  {first[0]}"
+        print(line)
+    return 0
+
+
 def cmd_pane(args: argparse.Namespace) -> int:
     """What a pane of a workmux session runs. Prints shell code, see pane.py."""
     sys.stdout.write(pane_mod.script(_load(), args.name, pane_mod.pane_id()))
@@ -1309,6 +1345,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("branch", nargs="?", default="")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("waiting", help="every session that waits for you, in every repo")
+    s.add_argument("--all", action="store_true", help="also the sessions that just finished")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_waiting)
 
     s = sub.add_parser("setup", help="make a worktree runnable, again")
     s.add_argument("--path", default="")

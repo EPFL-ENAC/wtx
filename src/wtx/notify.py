@@ -14,6 +14,11 @@ Two outputs per event:
 
 workmux keeps its own agent state, for its dashboard. wtx never reads it: wtx
 has states workmux does not have (permission, idle, landed, the phase).
+
+The hooks are machine wide, so they also fire for a plain `claude` that runs
+in no tmux session. That one gets a state too, keyed `plain:<conversation>`,
+and `wtx waiting` lists it with the others. Only the state and the banner:
+nothing else here is for it.
 """
 
 from __future__ import annotations
@@ -36,8 +41,9 @@ from .context import session_name
 from .proc import is_dry_run, say, which
 
 # What an agent hook can report. "landed" is not one: only land.finish writes
-# it, when a branch landed and its window waits for Enter to close it.
-STATES = ("permission", "idle", "stop", "start", "running")
+# it, when a branch landed and its window waits for Enter to close it. "end"
+# is the SessionEnd hook: the conversation is over (exit, /clear, /resume).
+STATES = ("permission", "idle", "stop", "start", "running", "end")
 
 EMOJI = {
     "permission": "\N{CLOSED LOCK WITH KEY}",
@@ -53,6 +59,20 @@ WAITING = ("permission", "idle", "landed")
 # Set on an agent wtx runs headless (wtx review). Its hooks still fire, and a
 # Stop from there must not say the session waits on the human.
 HEADLESS_ENV = "WTX_HEADLESS"
+
+# The key of an agent that runs in no tmux session: a plain `claude` in a
+# terminal or an editor. A tmux session name cannot hold `:` (tmux turns it
+# into a dash), so this key never names a tmux session, and a tmux session
+# never takes the state of a plain one.
+PLAIN = "plain:"
+
+
+def plain_name(conversation: str) -> str:
+    return f"{PLAIN}{conversation}"
+
+
+def is_plain(session: str) -> bool:
+    return session.startswith(PLAIN)
 
 
 def state_dir() -> Path:
@@ -127,23 +147,32 @@ def live_states() -> dict[str, dict]:
     A session killed from tmux never runs settle, so its state file stays
     behind. Nothing wants a state whose session is gone, so drop it here, once,
     and clear the file with it.
+
+    A plain session is not in tmux, so tmux cannot say it is gone. Its agent
+    process can: SessionEnd does not fire on a kill or a crash.
     """
     states = all_states()
+    for name in [n for n in states if is_plain(n) and not _alive(states[n])]:
+        del states[name]
+        settle(name)
     if not tmux.available():
         return states
     live = set(tmux.list_sessions())
-    for name in [n for n in states if n not in live]:
+    for name in [n for n in states if not is_plain(n) and n not in live]:
         del states[name]
         clear_state(name)
     return states
 
 
-def write_state(session: str, state: str, message: str = "") -> None:
+def write_state(session: str, state: str, message: str = "", **extra: object) -> None:
+    """extra is for a plain session (where it runs, its process). A wtx
+    session passes none, and its file keeps the four fields it always had."""
     payload = {
         "session": session,
         "state": state,
         "since": time.time(),
         "message": message[:400],
+        **extra,
     }
     with contextlib.suppress(OSError):
         state_file(session).write_text(json.dumps(payload))
@@ -307,7 +336,8 @@ def settle(session: str) -> None:
     """
     clear_state(session)
     close_desktop(session)
-    if tmux.available():
+    # tmux reads `=plain:<id>` as session "plain", window "<id>".
+    if not is_plain(session) and tmux.available():
         tmux.set_session_option(session, tmux.STATE_OPTION, "")
 
 
@@ -377,6 +407,129 @@ def payload_from_stdin() -> dict:
         return {}
 
 
+# ---------------------------------------------------------------------------
+# an agent outside tmux
+
+# What can sit between the agent and its hook. Claude Code runs a hook with
+# `sh -c`, and a `wtx` wrapper script would add one more.
+SHELLS = ("sh", "bash", "dash", "zsh", "fish")
+
+
+def _read_stat(pid: int) -> tuple[str, int, int] | None:
+    """The name, the parent and the start time of a process, from /proc.
+
+    The name is between the first `(` and the last `)`, and it can hold
+    spaces and brackets itself. So the rest is split after the last one.
+    """
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    head, _, rest = raw.rpartition(")")
+    fields = rest.split()
+    if "(" not in head or len(fields) < 20:
+        return None
+    try:
+        return head.partition("(")[2], int(fields[1]), int(fields[19])
+    except ValueError:
+        return None
+
+
+def _pid_namespace() -> str:
+    try:
+        return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return ""
+
+
+def agent_pid() -> tuple[int, int]:
+    """The agent process that ran this hook, and its start time. (0, 0) when
+    there is no /proc to ask.
+
+    The parent of the hook is not always the agent: it can be the `sh -c`
+    that ran the hook line, and that shell is gone a moment later.
+    """
+    pid = os.getppid()
+    for _ in range(4):
+        stat = _read_stat(pid)
+        if stat is None:
+            return 0, 0
+        name, parent, born = stat
+        if name not in SHELLS:
+            return pid, born
+        pid = parent
+    return 0, 0
+
+
+def _alive(data: dict) -> bool:
+    """Is the agent of a plain state still running? True when nobody can tell.
+
+    A pid alone says nothing, pids are reused: the start time must match too.
+    And the agent's Bash sandbox has a pid namespace of its own, where every
+    other process is hidden: from there each plain session would look dead
+    and lose its state. So only a reader in the hook's namespace judges.
+    """
+    pid = data.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return True  # only SessionEnd removes it
+    if not data.get("pidns") or data.get("pidns") != _pid_namespace():
+        return True
+    stat = _read_stat(pid)
+    return stat is not None and stat[2] == data.get("born")
+
+
+def _label(cwd: str) -> str:
+    """The folder of a plain session, short: `~` for the home."""
+    if not cwd:
+        return "?"
+    path, home = Path(cwd), Path.home()
+    if path == home:
+        return "~"
+    if path.is_relative_to(home):
+        return "~/" + path.relative_to(home).as_posix()
+    return cwd
+
+
+def label(session: str, data: dict) -> str:
+    """What a human reads for a session: its tmux name, or a plain one's folder."""
+    return _label(str(data.get("cwd", ""))) if is_plain(session) else session
+
+
+def _handle_plain(state: str, where: Path, payload: dict) -> int:
+    """A hook from an agent in no tmux session: a plain `claude`.
+
+    Only the state and the banner. The commit nudge, the handoff and auto-land
+    are about a wtx worktree and its tmux session, and a plain session has
+    neither. That is why handle returns here and never falls through.
+    """
+    conversation_id = str(payload.get("session_id", ""))
+    if not conversation_id:
+        # Nothing to key a state on. The banner, as before.
+        if state not in ("start", "running", "end"):
+            _spawn_desktop(where.name, state, str(payload.get("message", "")), cwd=where)
+        return 0
+    key = plain_name(conversation_id)
+    if state in ("start", "running", "end"):
+        # settle clears the state file first, then the banner: SessionEnd has
+        # 1.5 s, and the file is what the list reads.
+        settle(key)
+        return 0
+    message = str(payload.get("message", ""))
+    pid, born = agent_pid()
+    write_state(
+        key,
+        state,
+        message,
+        cwd=str(where),
+        conversation=conversation_id,
+        pid=pid,
+        born=born,
+        pidns=_pid_namespace() if pid else "",
+    )
+    _spawn_desktop(key, state, message, cwd=where, title=where.name)
+    return 0
+
+
 def handle(state: str, *, cwd: Path | None = None) -> int:
     """Called by the agent's hook. Reads the hook payload on stdin."""
     if state not in STATES:
@@ -389,28 +542,34 @@ def handle(state: str, *, cwd: Path | None = None) -> int:
     payload = payload_from_stdin()
     where = Path(payload.get("cwd") or cwd or Path.cwd())
     session = session_for(where)
+    if not session:
+        return _handle_plain(state, where, payload)
+    if state == "end":
+        # A wtx session keeps its state when its agent exits: land.finish
+        # writes "landed" and then the agent quits, and a handoff kills the
+        # old agent after the new one started. Teardown clears it.
+        return 0
     message = str(payload.get("message", ""))
     conversation_id = str(payload.get("session_id", ""))
-    if session and conversation_id:
+    if conversation_id:
         remember_conversation(session, conversation_id)
 
     if state in ("start", "running"):
-        if session:
-            settle(session)
-            # A new turn: the agent may be sent back to commit once more.
-            forget_nudge(session)
-            if state == "running":
-                mark_busy(session)
-            elif payload.get("source") != "compact":
-                # A compaction starts a session in the middle of a turn.
-                forget_busy(session)
+        settle(session)
+        # A new turn: the agent may be sent back to commit once more.
+        forget_nudge(session)
+        if state == "running":
+            mark_busy(session)
+        elif payload.get("source") != "compact":
+            # A compaction starts a session in the middle of a turn.
+            forget_busy(session)
         return 0
 
-    if session and state == "idle":
+    if state == "idle":
         # It waits on the human. A turn cut short with Esc fires no stop.
         forget_busy(session)
 
-    if session and state in ("stop", "idle"):
+    if state in ("stop", "idle"):
         # An accepted plan waiting for its implementation model: the session is
         # not waiting on the human, it is about to start work.
         from . import orchestrate
@@ -425,31 +584,40 @@ def handle(state: str, *, cwd: Path | None = None) -> int:
             # The agent goes on working: no state, no banner.
             print(nudge)
             return 0
-        if session:
-            forget_busy(session)
-            from . import autoland
+        forget_busy(session)
+        from . import autoland
 
-            if autoland.resume(session):
-                # The land runs again: the session does not wait on the human.
-                settle(session)
-                return 0
+        if autoland.resume(session):
+            # The land runs again: the session does not wait on the human.
+            settle(session)
+            return 0
 
-    if session:
-        write_state(session, state, message)
-        if tmux.available():
-            tmux.set_session_option(session, tmux.STATE_OPTION, state)
-    # An agent outside any wtx session (a plain terminal, an editor) still
-    # deserves the desktop notification. Its title is the directory, and a
-    # click opens a terminal there.
-    _spawn_desktop(session or where.name, state, message, cwd=where)
+    write_state(session, state, message)
+    if tmux.available():
+        tmux.set_session_option(session, tmux.STATE_OPTION, state)
+    _spawn_desktop(session, state, message, cwd=where)
     return 0
 
 
-def _spawn_desktop(session: str, state: str, message: str, *, cwd: Path) -> None:
-    """Fork the desktop notification so the hook returns straight away."""
+def _spawn_desktop(session: str, state: str, message: str, *, cwd: Path, title: str = "") -> None:
+    """Fork the desktop notification so the hook returns straight away.
+
+    session keys the banner (its id file), title is what the banner shows.
+    A plain session's key is no name for a human, its folder is.
+    """
     if which("notify-send") is None:
         return
-    cmd = [sys.executable, "-m", "wtx.notify", "--worker", session, state, message, str(cwd)]
+    cmd = [
+        sys.executable,
+        "-m",
+        "wtx.notify",
+        "--worker",
+        session,
+        state,
+        message,
+        str(cwd),
+        title or session,
+    ]
     with contextlib.suppress(OSError):
         subprocess.Popen(  # noqa: S603
             cmd,
@@ -591,9 +759,9 @@ def announce(title: str, body: str) -> None:
         )
 
 
-def _text(session: str, state: str, message: str) -> tuple[str, str]:
+def _text(title: str, state: str, message: str) -> tuple[str, str]:
     icon = EMOJI.get(state, "")
-    title = f"{icon} {session}".strip()
+    title = f"{icon} {title}".strip()
     body = message or {
         "permission": "waiting for permission",
         "idle": "waiting for you",
@@ -603,7 +771,7 @@ def _text(session: str, state: str, message: str) -> tuple[str, str]:
 
 
 def _send(
-    session: str, state: str, message: str, replace: str, *, action: bool = False
+    title: str, state: str, message: str, replace: str, *, action: bool = False
 ) -> tuple[str, str]:
     """Show the banner. Returns its id and what notify-send printed.
 
@@ -613,7 +781,7 @@ def _send(
     you on the wrong workspace. The click is caught on the bus instead, see
     _clicked. action=True is the fallback for a machine with no bus to watch.
     """
-    title, body = _text(session, state, message)
+    title, body = _text(title, state, message)
     args = ["notify-send", "-p", "-a", "wtx"]
     if replace:
         args += ["-r", replace]
@@ -704,7 +872,7 @@ def _end(proc: subprocess.Popen | None) -> None:
         proc.wait(timeout=2)
 
 
-def worker(session: str, state: str, message: str, cwd: str = "") -> int:
+def worker(session: str, state: str, message: str, cwd: str = "", title: str = "") -> int:
     """The half that outlives the hook: show the banner, act on a click.
 
     One worker per session at a time. A new one kills the one it replaces, or
@@ -723,7 +891,7 @@ def worker(session: str, state: str, message: str, cwd: str = "") -> int:
         # the focus: a notification with an action is not allowed to raise its
         # app, so a click only moves the tmux client. notify-send blocks until
         # then and prints the action name.
-        ident, printed = _send(session, state, message, previous_id, action=True)
+        ident, printed = _send(title or session, state, message, previous_id, action=True)
         if ident:
             write_id(session, ident, os.getpid())
         if "default" in printed:
@@ -732,7 +900,7 @@ def worker(session: str, state: str, message: str, cwd: str = "") -> int:
 
     watcher = _start_monitor()
     try:
-        ident, _ = _send(session, state, message, previous_id)
+        ident, _ = _send(title or session, state, message, previous_id)
         if not ident:
             return 0
         write_id(session, ident, os.getpid())
@@ -755,7 +923,9 @@ def _open_terminal(args: list[str]) -> None:
 
 
 def _open_session(session: str, cwd: str = "") -> None:
-    if not tmux.available() or not tmux.has_session(session):
+    if is_plain(session) or not tmux.available() or not tmux.has_session(session):
+        # A plain session cannot be raised from here: see "Which session needs
+        # you" in docs/features.md. A terminal in its folder is the best offer.
         if cwd:
             _open_terminal(["sh", "-c", f"cd {shlex.quote(cwd)} && exec ${{SHELL:-sh}}"])
         return
@@ -769,7 +939,7 @@ def _open_session(session: str, cwd: str = "") -> None:
 def status_line(max_items: int = 4) -> str:
     """One line for tmux status-right: the sessions waiting on you."""
     waiting = [
-        (data.get("since", 0), name, data.get("state", ""))
+        (data.get("since", 0), label(name, data), data.get("state", ""))
         for name, data in live_states().items()
         if data.get("state") in WAITING
     ]
@@ -783,10 +953,37 @@ def status_line(max_items: int = 4) -> str:
     return " ".join(parts)
 
 
+def waiting(everything: bool = False) -> list[dict]:
+    """Every session on the machine that waits for you, the longest wait first.
+
+    wtx sessions of every repo and plain ones. everything adds the states
+    that are not a wait (a finished run).
+    """
+    rows = []
+    for name, data in live_states().items():
+        state = data.get("state", "")
+        if not everything and state not in WAITING:
+            continue
+        rows.append(
+            {
+                "session": name,
+                "plain": is_plain(name),
+                "label": label(name, data),
+                "state": state,
+                "since": data.get("since", 0),
+                "message": data.get("message", ""),
+                "cwd": data.get("cwd", ""),
+                "conversation": data.get("conversation", ""),
+            }
+        )
+    rows.sort(key=lambda row: row["since"])
+    return rows
+
+
 def main(argv: list[str]) -> int:  # pragma: no cover - process entry point
     if argv and argv[0] == "--worker":
-        # _spawn_desktop is the only caller and always passes all four.
-        return worker(*argv[1:5])
+        # _spawn_desktop is the only caller and always passes all five.
+        return worker(*argv[1:6])
     return handle(argv[0] if argv else "idle")
 
 

@@ -570,6 +570,38 @@ at once. A new worker kills the one it replaces. It is killed by process group,
 so the pid is checked against `/proc/<pid>/cmdline` first: pids are reused, and
 killing a stale group takes down something unrelated.
 
+## sessions outside tmux
+
+**A plain session's key must never reach tmux.** It is `plain:<id>`, which no
+tmux session can be called (`:` becomes a dash). But tmux reads `-t
+=plain:<id>` as session `plain`, window `<id>`: a real session called `plain`
+would get the mark or be raised by a click. `settle` and `_open_session` skip
+tmux for a plain key.
+
+**A plain session must return early in the hook.** The commit nudge, the
+handoff and auto-land are about a wtx worktree. `handle` returns right after
+`session_for` finds no tmux session. It never puts the plain key in `session`
+and falls through.
+
+**SessionEnd does not end a wtx session.** `land.finish` writes `landed` and
+then the agent exits, and a handoff kills the old agent after the new one
+started. `end` touches nothing in a wtx session. Teardown clears it.
+
+**SessionEnd has 1.5 s and does not fire on a kill.** The hook removes the
+state file first, then closes the banner (gdbus can be slow). A kill or a crash
+fires nothing, so a plain state also keeps the pid of its agent, and every
+read of the list drops a state whose process is gone.
+
+**The parent of a hook is not the agent.** Claude Code runs a hook with
+`sh -c`, so `getppid()` can be a shell that is gone a moment later. wtx walks up
+past the shells. A pid alone is not enough either, pids are reused: the start
+time from `/proc/<pid>/stat` must match too.
+
+**The agent's sandbox hides every other process.** The Bash sandbox has its own
+pid namespace. A `wtx waiting` run from an agent would see each plain agent as
+dead and delete its state. The state keeps the pid namespace of the hook, and
+only a reader in the same one judges.
+
 ## installing
 
 **`uv tool install --force <path>` does not rebuild.** uv caches the built

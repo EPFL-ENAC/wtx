@@ -476,6 +476,9 @@ class ClaudeAgent:
             ],
             "Stop": [entry("*", "wtx notify stop")],
             "SessionStart": [entry("*", "wtx notify start")],
+            # Takes a plain session (no tmux) off the list. A wtx session
+            # ignores it, see notify.handle.
+            "SessionEnd": [entry("*", "wtx notify end")],
             "UserPromptSubmit": [entry("*", "wtx notify running")],
             "PostToolUse": [entry("ExitPlanMode", "wtx handoff")],
         }
