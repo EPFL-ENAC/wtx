@@ -18,6 +18,13 @@ build handoff, is not in the workmux config: that file is the same for every
 worktree. It travels in a one-shot launch record next to the state files,
 written by ensure_session just before `workmux open`, read and deleted here.
 No record means a plain session.
+
+A server pane with `on_demand = true` does not run its command when the
+session opens. It runs `wtx wait <name>` first, in a loop, see wait() below.
+`wtx start` only drops a file the pane is watching. The command itself stays
+the one this pane read from the main checkout's wtx.toml, so no caller can
+choose what the pane runs, and `wtx start` needs no tmux and no way out of the
+agent sandbox.
 """
 
 from __future__ import annotations
@@ -25,14 +32,18 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import select
 import shlex
+import sys
+import time
 from pathlib import Path
+from typing import TextIO
 
 from . import envfile, notify, tmux
 from .agents import base as agents
 from .agents.base import PROMPT_FILE
 from .context import Ctx
-from .proc import is_dry_run, warn
+from .proc import is_dry_run, warn, would_write
 
 
 def launch_file(session: str) -> Path:
@@ -108,8 +119,119 @@ def script(ctx: Ctx, name: str, pane_id: str) -> str:
     line = tmux.pane_command(ctx, pane, agent, rctx, brief=brief)
     load = envfile.load_snippet(ctx.cfg.owned_env_keys)
     folder = shlex.quote(str(ctx.root / pane.cwd))
+    if pane.role == "server" and pane.on_demand:
+        # .env.worktree is loaded once, before the loop, as for every pane.
+        # Loaded again on each start, a line the agent wrote in it would run
+        # outside the sandbox whenever the agent asks, not only when a human
+        # opens the session.
+        wait_line = f"wtx wait {shlex.quote(pane.name)}"
+        return f"cd {folder} && {{ {load}; while {wait_line}; do {line}; done; }}\n"
     return f"cd {folder} && {{ {load}; {line}; }}\n"
 
 
 def pane_id() -> str:
     return os.environ.get("TMUX_PANE", "")
+
+
+# A request older than this is left over from a session that was not there to
+# take it. It must not start a server in the next one.
+STALE_AFTER = 30.0
+
+
+def request_file(ctx: Ctx, name: str) -> Path:
+    """The file `wtx start` drops and the pane's `wtx wait` takes.
+
+    In .wt-logs/, which both ignore lists already hold, and which the agent
+    can write from its sandbox.
+    """
+    return ctx.logs_dir / f"{name}.start"
+
+
+def _take_request(path: Path) -> bool:
+    """True when a fresh request was there. It is gone after this either way."""
+    try:
+        age = time.time() - path.lstat().st_mtime
+    except OSError:
+        return False
+    try:
+        path.unlink()
+    except OSError:
+        # Taken by someone else, or not a file at all: no request.
+        return False
+    return age <= STALE_AFTER
+
+
+def _readable(stream: TextIO | None) -> bool:
+    if stream is None or stream.closed:
+        return False
+    try:
+        stream.fileno()
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def wait(ctx: Ctx, name: str, *, stdin: TextIO | None = None, poll: float = 0.5) -> int:
+    """Hold an on demand server pane until someone starts it.
+
+    The pane runs `while wtx wait NAME; do CMD; done`. This returns 0 on
+    Enter in the pane or on a request from `wtx start`, and the pane runs its
+    command. When the server stops, the pane waits again, so it can be
+    started again. Ctrl-C here gives the shell back (130 from _guarded).
+    """
+    if not name or "/" in name or name.startswith("."):
+        warn(f"{name!r} is not a pane name")
+        return 1
+    path = request_file(ctx, name)
+    stream = sys.stdin if stdin is None else stdin
+    watch = _readable(stream)
+    hint = "Press Enter here, or run" if watch else "Run"
+    print(f"wtx: {name} is not started. {hint} `wtx start {name}`.", flush=True)
+    while True:
+        if _take_request(path):
+            print(f"wtx: starting {name}, asked by wtx start", flush=True)
+            return 0
+        if not watch:
+            time.sleep(poll)
+            continue
+        ready, _, _ = select.select([stream], [], [], poll)
+        if ready:
+            if stream.readline() == "":
+                # End of input is not an Enter. Keep waiting on the file.
+                watch = False
+                continue
+            print(f"wtx: starting {name}", flush=True)
+            return 0
+
+
+def request_start(ctx: Ctx, name: str, *, timeout: float = 5.0, poll: float = 0.1) -> bool:
+    """Ask the pane of an on demand server to start it. True when it did.
+
+    False when nobody took the request: the server runs already, or the
+    session is not open. The request is removed then, see STALE_AFTER.
+    """
+    path = request_file(ctx, name)
+    if would_write(path):
+        return True
+    ctx.logs_dir.mkdir(parents=True, exist_ok=True)
+    # A human runs this outside the sandbox, on a folder the agent can write.
+    # Never follow a link it left there: remove the name, then create it new.
+    with contextlib.suppress(FileNotFoundError):
+        path.unlink()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(f"{time.time()}\n")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not os.path.lexists(path):
+            return True
+        time.sleep(poll)
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        # Taken in the last moment.
+        return True
+    except OSError:
+        pass
+    return False

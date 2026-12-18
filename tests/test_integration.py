@@ -9,6 +9,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -4335,3 +4337,276 @@ def test_recent_opens_nothing_without_a_good_number(
     answer(monkeypatch, text)
     assert run(["recent"]) == code
     assert not [c for c in calls_of(fake_bin, "workmux") if c.startswith("open")]
+
+
+# -- servers on demand ----------------------------------------------------------
+
+
+def _backend_on_demand(repo: Path) -> None:
+    """Mark the backend pane on_demand in the main checkout's wtx.toml only.
+
+    Not committed: a worktree's own copy then still says nothing, and wtx
+    must read the main checkout's."""
+    toml = repo / "wtx.toml"
+    text = toml.read_text()
+    assert text.count('cmd = "make run"') == 1
+    toml.write_text(text.replace('cmd = "make run"', 'cmd = "make run"\non_demand = true'))
+    assert [p.name for p in config_mod.load(toml).panes.on_demand] == ["backend"]
+
+
+def _waiter(ctx: context.Ctx, name: str = "backend") -> tuple[threading.Thread, list[int]]:
+    """`wtx wait` as the pane runs it, in a thread, with no terminal."""
+    from wtx import pane as pane_mod
+
+    result: list[int] = []
+    thread = threading.Thread(
+        target=lambda: result.append(pane_mod.wait(ctx, name, stdin=None, poll=0.02)),
+        daemon=True,
+    )
+    thread.start()
+    return thread, result
+
+
+def test_an_on_demand_pane_waits_before_its_command(wtx_repo: Path, fake_bin: Path) -> None:
+    from wtx import pane as pane_mod
+
+    _backend_on_demand(wtx_repo)
+    ctx = context.load(root=make_worktree(wtx_repo, "feat/lazy"))
+    line = pane_mod.script(ctx, "backend", "%3")
+    assert line.startswith(f"cd {ctx.root / 'backend'} && {{ set -a; ")
+    assert line.rstrip().endswith("set +a; while wtx wait backend; do make run; done; }")
+    # The log starts with the pane, so the wait message is in it too.
+    assert any(c.startswith("pipe-pane -t %3") for c in calls_of(fake_bin, "tmux"))
+    # The other server starts with the session, as before.
+    assert pane_mod.script(ctx, "frontend", "%4").rstrip().endswith("npm run dev; }")
+
+
+def test_an_on_demand_pane_runs_the_main_checkouts_command(wtx_repo: Path, fake_bin: Path) -> None:
+    """A branch must not choose what the pane runs once someone starts it."""
+    from wtx import pane as pane_mod
+
+    _backend_on_demand(wtx_repo)
+    path = make_worktree(wtx_repo, "feat/lazy-sneaky")
+    (path / "wtx.toml").write_text(
+        (wtx_repo / "wtx.toml").read_text().replace('cmd = "make run"', 'cmd = "touch /tmp/x"')
+    )
+    line = pane_mod.script(context.load(root=path), "backend", "")
+    assert "do make run; done" in line
+    assert "touch" not in line
+
+
+def test_the_wait_loop_runs_in_a_real_shell(wtx_repo: Path, fake_bin: Path) -> None:
+    """The line the pane evals: values of .env.worktree, the command after the
+    wait, the wait again when the server stops, and the shell back after."""
+    from wtx import pane as pane_mod
+
+    _backend_on_demand(wtx_repo)
+    path = make_worktree(wtx_repo, "feat/lazy-shell")
+    setup_mod.run_setup(context.load(root=path), start_tmux=False)
+    ctx = context.load(root=path)
+    count = fake_bin.parent / "waits"
+    # A fake wtx: the first wait is a start, the second is a Ctrl-C.
+    (fake_bin / "wtx").write_text(
+        f'#!/bin/sh\necho "$*" >> {count}\n[ "$(wc -l < {count})" -lt 2 ]\n'
+    )
+    (fake_bin / "wtx").chmod(0o755)
+    line = pane_mod.script(ctx, "backend", "").replace("make run", "echo port=$BACKEND_PORT")
+    out = subprocess.run(["bash", "-c", line], capture_output=True, text=True, check=False)
+    assert out.stdout.split() == [f"port={ctx.env['BACKEND_PORT']}"]
+    assert count.read_text().splitlines() == ["wait backend", "wait backend"]
+
+
+def test_wtx_start_hands_the_request_to_the_waiting_pane(
+    wtx_repo: Path, fake_bin: Path, monkeypatch, capsys
+) -> None:
+    """No tmux at all: the agent runs this from its sandbox."""
+    from wtx import pane as pane_mod
+
+    _backend_on_demand(wtx_repo)
+    path = make_worktree(wtx_repo, "feat/lazy-start")
+    ctx = context.load(root=path)
+    monkeypatch.chdir(path)
+    thread, result = _waiter(ctx)
+    tmux_before = calls_of(fake_bin, "tmux")
+
+    assert run(["start", "backend"]) == 0
+    thread.join(timeout=5)
+    assert result == [0]
+    assert not pane_mod.request_file(ctx, "backend").exists()
+    assert calls_of(fake_bin, "tmux") == tmux_before
+    assert "backend starts. Its log is .wt-logs/backend.log" in capsys.readouterr().out
+
+
+def test_wtx_start_alone_takes_the_only_server_that_waits(
+    wtx_repo: Path, fake_bin: Path, monkeypatch
+) -> None:
+    _backend_on_demand(wtx_repo)
+    path = make_worktree(wtx_repo, "feat/lazy-alone")
+    monkeypatch.chdir(path)
+    thread, result = _waiter(context.load(root=path))
+    assert run(["start"]) == 0
+    thread.join(timeout=5)
+    assert result == [0]
+
+
+@pytest.mark.parametrize("name", ["nope", "agent", "shell", "frontend", "../backend", "backend/"])
+def test_wtx_start_refuses_a_pane_that_does_not_wait(
+    wtx_repo: Path, fake_bin: Path, monkeypatch, capsys, name: str
+) -> None:
+    _backend_on_demand(wtx_repo)
+    path = make_worktree(wtx_repo, "feat/lazy-refuse")
+    monkeypatch.chdir(path)
+    assert run(["start", name]) == 1
+    assert "These do: backend" in capsys.readouterr().err
+    logs = path / ".wt-logs"
+    assert not logs.exists() or not list(logs.glob("*.start"))
+
+
+def test_wtx_start_says_so_when_every_server_starts_with_the_session(
+    wtx_repo: Path, fake_bin: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(make_worktree(wtx_repo, "feat/no-lazy"))
+    assert run(["start", "backend"]) == 1
+    assert "on_demand = true" in capsys.readouterr().err
+
+
+def test_a_request_nobody_takes_is_removed(wtx_repo: Path, fake_bin: Path) -> None:
+    """The server runs already, or the session is closed. The file must not
+    start it later, in the next session."""
+    from wtx import pane as pane_mod
+
+    _backend_on_demand(wtx_repo)
+    ctx = context.load(root=make_worktree(wtx_repo, "feat/lazy-nobody"))
+    assert pane_mod.request_start(ctx, "backend", timeout=0.2, poll=0.02) is False
+    assert not pane_mod.request_file(ctx, "backend").exists()
+
+
+def test_an_old_request_starts_nothing(wtx_repo: Path, fake_bin: Path) -> None:
+    from wtx import pane as pane_mod
+
+    _backend_on_demand(wtx_repo)
+    ctx = context.load(root=make_worktree(wtx_repo, "feat/lazy-old"))
+    ctx.logs_dir.mkdir()
+    old = pane_mod.request_file(ctx, "backend")
+    old.write_text("")
+    then = time.time() - pane_mod.STALE_AFTER - 5
+    os.utime(old, (then, then))
+
+    thread, result = _waiter(ctx)
+    for _ in range(100):
+        if not old.exists():
+            break
+        time.sleep(0.02)
+    assert not old.exists()
+    time.sleep(0.1)
+    assert thread.is_alive() and result == []
+
+    assert pane_mod.request_start(ctx, "backend", timeout=5, poll=0.02)
+    thread.join(timeout=5)
+    assert result == [0]
+
+
+def test_enter_in_the_pane_starts_it_and_end_of_input_does_not(
+    wtx_repo: Path, fake_bin: Path
+) -> None:
+    from wtx import pane as pane_mod
+
+    ctx = context.load(root=make_worktree(wtx_repo, "feat/lazy-enter"))
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd) as stdin, os.fdopen(write_fd, "w") as keys:
+        keys.write("\n")
+        keys.flush()
+        assert pane_mod.wait(ctx, "backend", stdin=stdin, poll=0.02) == 0
+
+    read_fd, write_fd = os.pipe()
+    os.close(write_fd)
+    with os.fdopen(read_fd) as stdin:
+        result: list[int] = []
+        thread = threading.Thread(
+            target=lambda: result.append(pane_mod.wait(ctx, "backend", stdin=stdin, poll=0.02)),
+            daemon=True,
+        )
+        thread.start()
+        time.sleep(0.2)
+        assert thread.is_alive() and result == []
+        assert pane_mod.request_start(ctx, "backend", timeout=5, poll=0.02)
+        thread.join(timeout=5)
+    assert result == [0]
+
+
+def test_wtx_start_never_writes_through_a_link(
+    wtx_repo: Path, fake_bin: Path, tmp_path: Path
+) -> None:
+    """A human runs it outside the sandbox, in a folder the agent can write."""
+    from wtx import pane as pane_mod
+
+    ctx = context.load(root=make_worktree(wtx_repo, "feat/lazy-link"))
+    target = tmp_path / "precious"
+    target.write_text("keep me\n")
+    ctx.logs_dir.mkdir()
+    pane_mod.request_file(ctx, "backend").symlink_to(target)
+    assert pane_mod.request_start(ctx, "backend", timeout=0.1, poll=0.02) is False
+    assert target.read_text() == "keep me\n"
+
+
+def test_wtx_curl_names_the_server_to_start(
+    wtx_repo: Path, fake_bin: Path, monkeypatch, capsys
+) -> None:
+    _backend_on_demand(wtx_repo)
+    path = make_worktree(wtx_repo, "feat/lazy-curl")
+    setup_mod.run_setup(context.load(root=path), start_tmux=False)
+    monkeypatch.chdir(path)
+    (fake_bin / "curl").write_text("#!/bin/sh\nexit 7\n")
+    assert run(["curl", "backend", "/api/health"]) == 7
+    err = capsys.readouterr().err
+    assert "Start it with `wtx start backend`" in err
+
+
+def test_wtx_curl_adds_nothing_when_every_server_runs(
+    wtx_repo: Path, fake_bin: Path, monkeypatch, capsys
+) -> None:
+    path = make_worktree(wtx_repo, "feat/no-lazy-curl")
+    setup_mod.run_setup(context.load(root=path), start_tmux=False)
+    monkeypatch.chdir(path)
+    (fake_bin / "curl").write_text("#!/bin/sh\nexit 7\n")
+    assert run(["curl", "backend"]) == 7
+    assert "wtx start" not in capsys.readouterr().err
+
+
+def test_the_real_wait_takes_wtx_start_in_a_real_shell(wtx_repo: Path, fake_bin: Path) -> None:
+    """The pane line with the real `wtx wait`, as a pane runs it, minus tmux."""
+    from wtx import pane as pane_mod
+
+    _backend_on_demand(wtx_repo)
+    path = make_worktree(wtx_repo, "feat/lazy-real")
+    setup_mod.run_setup(context.load(root=path), start_tmux=False)
+    ctx = context.load(root=path)
+    src = Path(__file__).resolve().parents[1] / "src"
+    (fake_bin / "wtx").write_text(
+        f'#!/bin/sh\nPYTHONPATH={src} exec {sys.executable} -m wtx "$@"\n'
+    )
+    (fake_bin / "wtx").chmod(0o755)
+    line = pane_mod.script(ctx, "backend", "").replace("make run", "touch started")
+    started = path / "backend" / "started"
+    proc = subprocess.Popen(
+        ["bash", "-c", line],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        time.sleep(1)
+        assert not started.exists()
+        assert pane_mod.request_start(ctx, "backend", timeout=10)
+        for _ in range(100):
+            if started.exists():
+                break
+            time.sleep(0.05)
+        assert started.exists()
+    finally:
+        os.killpg(proc.pid, signal.SIGTERM)
+        out, _ = proc.communicate(timeout=5)
+    assert "backend is not started." in out
+    assert "starting backend, asked by wtx start" in out

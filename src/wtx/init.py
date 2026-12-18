@@ -56,7 +56,7 @@ Every branch has its own git worktree, tmux session and agent. The session is
   Never hardcode a port, read {port_keys} from the environment.
 - The dev servers are already running in their own panes. Do not start them
   again. Read `.wt-logs/*.log` to see what they are doing, the sandbox cannot
-  reach the tmux socket.
+  reach the tmux socket.{on_demand}
 - `wtx curl <family> [path] [curl args]` is how you reach them. It fills in this
   worktree's port and never prompts, whatever the method: `wtx curl backend
   /api/health`. Plain curl runs in the sandbox and cannot reach a local port.
@@ -576,6 +576,7 @@ _NOTES = {
     "python_version_file": "uv does not look up the tree for it",
     "computed": "written by a hook, wtx carries them over",
     "log": "mirrored to .wt-logs/, the agent reads it",
+    "on_demand": "not started with the session, `wtx start` starts it",
 }
 
 _EMPTY = (None, "", 0, [], {}, False)
@@ -661,7 +662,11 @@ def render_toml(answers: dict[str, Any]) -> str:
             lines += [
                 "",
                 "[[panes.pane]]",
-                *_keys(pane, ("name", "role", "cwd", "cmd", "log"), always=("name", "role")),
+                *_keys(
+                    pane,
+                    ("name", "role", "cwd", "cmd", "log", "on_demand"),
+                    always=("name", "role"),
+                ),
             ]
         lines.append("")
 
@@ -794,13 +799,27 @@ def _env_key(family: dict[str, Any]) -> str:
 def claude_section(answers: dict[str, Any]) -> str:
     repo = answers.get("repo", {})
     panes = [p["name"] for p in answers.get("panes", {}).get("pane", [])]
+    waiting = [
+        p["name"]
+        for p in answers.get("panes", {}).get("pane", [])
+        if p.get("on_demand") and p.get("role") == "server"
+    ]
     keys = [_env_key(f) for f in answers.get("ports", {}).get("family", [])]
+    on_demand = ""
+    if waiting:
+        names = ", ".join(f"`{n}`" for n in waiting)
+        on_demand = (
+            f"\n- Except {names}: not started with the session. Start one only when\n"
+            f"  you need it, with `wtx start {waiting[0]}`. It runs in its own pane, with\n"
+            "  this worktree's ports and its log. Never run its command yourself."
+        )
     protected = " and ".join(f"`{b}`" for b in repo.get("protected_branches", []))
     text = CLAUDE_SECTION.format(
         repo=repo.get("name", "the repo"),
         panes=", ".join(f"`{p}`" for p in panes) or "one agent pane",
         port_keys=", ".join(f"`{k}`" for k in keys) or "the port variables",
         protected=protected or "the protected branches",
+        on_demand=on_demand,
     )
     ext = answers.get("repos", [])
     if ext:

@@ -2,6 +2,7 @@
   "permissions": {
     "allow": [
       "Bash(wtx curl *)",
+      "Bash(wtx start *)",
       "Bash(curl *)"
     ],
     "ask": [

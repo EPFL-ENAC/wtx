@@ -77,6 +77,11 @@ tmux socket nor a port from Bash. Two things follow, and both are automatic:
   method and no prompt. Say so in the repo's CLAUDE.md: it is not guessable, and
   plain curl runs in the sandbox and cannot reach a local port.
 
+A server pane can also wait instead of starting with the session:
+`on_demand = true`. Ask about it when several worktrees run at once and the
+servers are heavy. The human presses Enter in the pane, or anyone runs
+`wtx start <name>`, the agent included.
+
 ## read or pair
 
 - **read**: the agent reads the directory with no prompt and can never write in

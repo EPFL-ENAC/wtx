@@ -102,6 +102,8 @@ class Pane:
     cwd: str = "."
     cmd: str = ""
     log: bool = False
+    # A server that waits for `wtx start` instead of starting with the session.
+    on_demand: bool = False
 
 
 @dataclass(frozen=True)
@@ -110,6 +112,16 @@ class PanesCfg:
 
     def by_role(self, role: str) -> tuple[Pane, ...]:
         return tuple(p for p in self.panes if p.role == role)
+
+    @property
+    def on_demand(self) -> tuple[Pane, ...]:
+        """The server panes that wait for `wtx start`."""
+        return tuple(p for p in self.by_role("server") if p.on_demand)
+
+    @property
+    def always_on(self) -> tuple[Pane, ...]:
+        """The server panes that start with the session."""
+        return tuple(p for p in self.by_role("server") if not p.on_demand)
 
     @property
     def agent_pane(self) -> Pane | None:
@@ -674,6 +686,8 @@ def validate(cfg: WtxConfig) -> list[str]:
     for p in cfg.panes.panes:
         if p.role == "server" and not p.cmd:
             errs.append(f"pane {p.name} has role server but no cmd")
+        if p.on_demand and p.role != "server":
+            errs.append(f"pane {p.name} has on_demand but its role is not server")
     seen_repo: set[str] = set()
     for r in cfg.repos:
         if r.name in seen_repo:
