@@ -135,7 +135,12 @@ def _write_prompt(
     (the plan is approved) gets no such line: there is no plan to end.
     """
     candidate = Path(prompt).expanduser()
-    text = candidate.read_text() if candidate.is_file() else prompt
+    try:
+        is_file = candidate.is_file()
+    except (OSError, ValueError):
+        # A long brief is not a path: stat refuses a name that long.
+        is_file = False
+    text = candidate.read_text() if is_file else prompt
     text = text.rstrip() + "\n"
     if cfg.agent.orchestration.enabled and phase == "plan":
         text += orchestrate.PLAN_INSTRUCTION
