@@ -2120,3 +2120,23 @@ def test_init_writes_on_demand_back() -> None:
     cfg = parse(tomllib.loads(text))
     assert [p.name for p in cfg.panes.on_demand] == ["backend"]
     assert "wtx start backend" in init_mod.claude_section(answers)
+
+
+def test_a_long_brief_is_text_and_not_a_path(tmp_path: Path) -> None:
+    """--prompt is a file or the text itself. To know which, wtx stats it.
+
+    A brief of several lines is longer than a file name may be, and stat
+    then raises OSError (errno 36) instead of saying "no such file". wtx
+    crashed after the worktree was made, before the brief was written.
+    """
+    from wtx.cli import PROMPT_FILE, _write_prompt
+
+    cfg = parse({})
+    brief = "Add a view for the team lead.\n" * 20
+    _write_prompt(tmp_path, brief, cfg)
+    assert (tmp_path / PROMPT_FILE).read_text().startswith(brief)
+
+    path = tmp_path / "brief.md"
+    path.write_text("from a file\n")
+    _write_prompt(tmp_path, str(path), cfg)
+    assert (tmp_path / PROMPT_FILE).read_text().startswith("from a file\n")
